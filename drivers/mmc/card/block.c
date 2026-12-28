@@ -841,6 +841,20 @@ out:
 	return ERR_PTR(err);
 }
 
+#define MMC_RPMB_READ_RETRIES	3
+
+/* Counter and data reads can be repeated, authenticated writes cannot. */
+static bool mmc_blk_rpmb_is_read(struct mmc_blk_ioc_data *req)
+{
+	u16 type;
+
+	if (!req->buf || req->buf_bytes < 512)
+		return false;
+
+	type = req->buf[510] << 8 | req->buf[511];
+	return type == 2 || type == 4;
+}
+
 static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	struct mmc_ioc_rpmb __user *ic_ptr)
 {
@@ -853,6 +867,7 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	struct scatterlist sg;
 	int err = 0, i = 0;
 	u32 status = 0;
+	int retries;
 
 	/* The caller must have CAP_SYS_RAWIO */
 	if (!capable(CAP_SYS_RAWIO))
@@ -883,6 +898,9 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	if (mmc_card_get_bkops_en_manual(card))
 		mmc_stop_bkops(card);
 
+	retries = mmc_blk_rpmb_is_read(idata->data[0]) ?
+			MMC_RPMB_READ_RETRIES : 0;
+retry:
 	err = mmc_blk_part_switch(card, md);
 	if (err)
 		goto cmd_rel_host;
@@ -976,6 +994,13 @@ static int mmc_blk_ioctl_rpmb_cmd(struct block_device *bdev,
 	}
 
 cmd_rel_host:
+	if (err && err != -EFAULT && retries-- > 0) {
+		dev_warn(mmc_dev(card->host), "%s: read failed %d, retrying\n",
+				__func__, err);
+		usleep_range(5000, 10000);
+		goto retry;
+	}
+
 	mmc_release_host(card->host);
 	mmc_rpm_release(card->host, &card->dev);
 
